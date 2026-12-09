@@ -7,12 +7,16 @@ const mocks = vi.hoisted(() => ({
   // brandConfig is saved through patchBrandConfig: re-read the brand (findBrand), then a compare-and-set updateMany
   updateBrandConfig: vi.fn(async () => ({ count: 1 })),
   updatePost: vi.fn(async () => ({})),
+  executeRaw: undefined as ReturnType<typeof vi.fn> | undefined,
 }));
 
 vi.mock("@/lib/prisma", () => ({
   prisma: {
     brand: { findUnique: mocks.findBrand, update: mocks.updateBrand, updateMany: mocks.updateBrandConfig },
     post: { findMany: mocks.findPosts, update: mocks.updatePost },
+    get $executeRaw() {
+      return mocks.executeRaw;
+    },
   },
 }));
 
@@ -51,6 +55,7 @@ const posts = (prefix: string, formulaId: string, views: number[]) =>
 describe("learnBrandGrowth", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mocks.executeRaw = undefined;
     mocks.findBrand.mockResolvedValue({
       id: "brand_1",
       // Stored weights already drifted to the ceiling from previous daily runs.
@@ -244,5 +249,24 @@ describe("learnBrandGrowth", () => {
 
     const updatedIds = mocks.updatePost.mock.calls.map((call) => (call as unknown as [{ where: { id: string } }])[0].where.id);
     expect(updatedIds.sort()).toEqual(["a0", "n0"]);
+  });
+
+  it("batches post score updates via $executeRaw when available and falls back on error", async () => {
+    mocks.executeRaw = vi.fn(async () => 2);
+    mocks.findPosts.mockResolvedValue([...posts("a", "normal", [100]), ...posts("b", "normal", [500])]);
+
+    const bulkResult = await learnBrandGrowth("brand_1");
+    expect(mocks.executeRaw).toHaveBeenCalledTimes(1);
+    expect(mocks.updatePost).not.toHaveBeenCalled();
+    expect(bulkResult.scoredPosts).toBe(2);
+    expect(bulkResult.scoreWriteFailures).toBe(0);
+
+    vi.clearAllMocks();
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    mocks.executeRaw = vi.fn().mockRejectedValueOnce(new Error("raw update failed"));
+    const fallbackResult = await learnBrandGrowth("brand_1");
+    expect(mocks.executeRaw).toHaveBeenCalledTimes(1);
+    expect(mocks.updatePost).toHaveBeenCalledTimes(2);
+    expect(fallbackResult.scoredPosts).toBe(2);
   });
 });

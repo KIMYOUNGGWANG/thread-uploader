@@ -116,14 +116,14 @@ export function instagramPublicationFromPost(post: InstagramMirrorPost): Publica
 
 // Tokens stay on Brand in this phase, so the ChannelAccount token columns are left empty.
 export async function ensureLegacyChannelAccount(brandId: string, platform: ChannelPlatform): Promise<string> {
+  const existing = await prisma.channelAccount.findFirst({ where: { brandId, platform }, select: { id: true } });
+  if (existing) return existing.id;
+
   const brand = await prisma.brand.findUnique({
     where: { id: brandId },
     select: { threadsUserId: true, instagramUserId: true, instagramUsername: true, instagramConnectedAt: true },
   });
   if (!brand) throw new Error(`Brand not found: ${brandId}`);
-
-  const existing = await prisma.channelAccount.findFirst({ where: { brandId, platform }, select: { id: true } });
-  if (existing) return existing.id;
 
   const identity = platform === "threads"
     ? { externalUserId: brand.threadsUserId }

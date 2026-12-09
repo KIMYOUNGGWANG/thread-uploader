@@ -1,3 +1,4 @@
+import { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
 import { withThreadsMetrics } from "@/lib/channels/learning-metrics";
 import { diffLearningInputs } from "@/lib/channels/learning-input-diff";
@@ -161,29 +162,7 @@ export async function learnBrandGrowth(brandId: string) {
   if (updatedBrandConfig) await patchBrandConfig(brandId, brand?.brandConfig, updatedBrandConfig);
 
   const now = new Date();
-  let scoredPosts = 0;
-  let scoreWriteFailures = 0;
-
-  for (const post of allScoredPosts) {
-    const { performanceScore } = post;
-    try {
-      await prisma.post.update({
-        where: { id: post.id },
-        data: {
-          performanceScore,
-          performanceTier: getPerformanceTier(performanceScore),
-          learnedAt: now,
-        },
-      });
-      scoredPosts++;
-    } catch (error) {
-      scoreWriteFailures++;
-      console.warn(
-        `[growth] score write skipped for ${post.id}:`,
-        error instanceof Error ? error.message : error
-      );
-    }
-  }
+  const { scoredPosts, scoreWriteFailures } = await persistPostScores(allScoredPosts, now);
 
   return {
     success: true,
@@ -210,3 +189,95 @@ export async function learnBrandGrowth(brandId: string) {
 }
 
 export const runGrowthFeedbackLoop = learnBrandGrowth;
+
+const SCORE_UPDATE_BATCH_SIZE = 150;
+const SCORE_UPDATE_CONCURRENCY = 10;
+
+async function updatePostScoreIndividually(
+  posts: Array<{ id: string; performanceScore: number }>,
+  now: Date
+): Promise<{ scoredPosts: number; scoreWriteFailures: number }> {
+  let scoredPosts = 0;
+  let scoreWriteFailures = 0;
+
+  for (let i = 0; i < posts.length; i += SCORE_UPDATE_CONCURRENCY) {
+    const chunk = posts.slice(i, i + SCORE_UPDATE_CONCURRENCY);
+    const results = await Promise.all(
+      chunk.map(async (post) => {
+        try {
+          await prisma.post.update({
+            where: { id: post.id },
+            data: {
+              performanceScore: post.performanceScore,
+              performanceTier: getPerformanceTier(post.performanceScore),
+              learnedAt: now,
+            },
+          });
+          return true;
+        } catch (error) {
+          console.warn(
+            `[growth] score write skipped for ${post.id}:`,
+            error instanceof Error ? error.message : error
+          );
+          return false;
+        }
+      })
+    );
+    for (const ok of results) {
+      if (ok) scoredPosts++;
+      else scoreWriteFailures++;
+    }
+  }
+
+  return { scoredPosts, scoreWriteFailures };
+}
+
+async function persistPostScores(
+  posts: Array<{ id: string; performanceScore: number }>,
+  now: Date
+): Promise<{ scoredPosts: number; scoreWriteFailures: number }> {
+  if (posts.length === 0) return { scoredPosts: 0, scoreWriteFailures: 0 };
+
+  const executeRaw = (prisma as { $executeRaw?: typeof prisma.$executeRaw }).$executeRaw;
+  if (typeof executeRaw !== "function") {
+    return updatePostScoreIndividually(posts, now);
+  }
+
+  let scoredPosts = 0;
+  let scoreWriteFailures = 0;
+
+  for (let i = 0; i < posts.length; i += SCORE_UPDATE_BATCH_SIZE) {
+    const chunk = posts.slice(i, i + SCORE_UPDATE_BATCH_SIZE);
+    try {
+      const values = chunk.map((post) =>
+        Prisma.sql`(${post.id}::text, ${post.performanceScore}::integer, ${getPerformanceTier(post.performanceScore)}::text)`
+      );
+      const updatedCount = await executeRaw.call(
+        prisma,
+        Prisma.sql`
+          UPDATE "Post" AS p
+          SET "performanceScore" = v.score,
+              "performanceTier" = v.tier,
+              "learnedAt" = ${now}
+          FROM (VALUES ${Prisma.join(values)}) AS v(id, score, tier)
+          WHERE p.id = v.id
+        `
+      );
+      const updated = typeof updatedCount === "number" ? updatedCount : chunk.length;
+      scoredPosts += updated;
+      if (updated < chunk.length) {
+        scoreWriteFailures += chunk.length - updated;
+      }
+    } catch (error) {
+      console.warn(
+        `[growth] batch score write failed for chunk (${chunk.length} posts), falling back to individual updates:`,
+        error instanceof Error ? error.message : error
+      );
+      const fallback = await updatePostScoreIndividually(chunk, now);
+      scoredPosts += fallback.scoredPosts;
+      scoreWriteFailures += fallback.scoreWriteFailures;
+    }
+  }
+
+  return { scoredPosts, scoreWriteFailures };
+}

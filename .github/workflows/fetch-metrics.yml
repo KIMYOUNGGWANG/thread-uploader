@@ -23,7 +23,7 @@ jobs:
           status=0
           for path in refresh-token fetch-metrics channel-metrics learn shadowban-check; do
             echo "::group::$path"
-            curl --fail-with-body --show-error --silent --location --max-time 90 \
+            curl --fail-with-body --show-error --silent --location --max-time 180 \
               -H "Authorization: Bearer ${CRON_SECRET}" \
               "${APP_URL%/}/api/cron/${path}" || status=1
             echo

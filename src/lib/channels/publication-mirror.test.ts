@@ -102,10 +102,10 @@ describe("instagramPublicationFromPost", () => {
 describe("ensureLegacyChannelAccount", () => {
   beforeEach(() => vi.resetAllMocks());
 
-  it("reuses the existing row for a brand without threadsUserId", async () => {
-    vi.mocked(prisma.brand.findUnique).mockResolvedValue({ threadsUserId: null, accessToken: "enc" } as never);
+  it("reuses the existing row for a brand without querying Brand again", async () => {
     vi.mocked(prisma.channelAccount.findFirst).mockResolvedValue({ id: "ca1" } as never);
     await expect(ensureLegacyChannelAccount("b1", "threads")).resolves.toBe("ca1");
+    expect(prisma.brand.findUnique).not.toHaveBeenCalled();
     expect(prisma.channelAccount.create).not.toHaveBeenCalled();
   });
 
