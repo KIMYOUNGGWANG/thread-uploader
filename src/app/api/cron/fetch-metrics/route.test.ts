@@ -23,7 +23,7 @@ vi.mock("@/lib/channels/publication-mirror", () => ({
 import { prisma } from "@/lib/prisma";
 import { mirrorThreadsFromPost } from "@/lib/channels/publication-mirror";
 import { getFreshBrandCredentials } from "@/lib/threads-api";
-import { GET } from "./route";
+import { GET, maxDuration } from "./route";
 
 describe("GET /api/cron/fetch-metrics", () => {
   beforeEach(() => {
@@ -72,5 +72,20 @@ describe("GET /api/cron/fetch-metrics", () => {
     expect(body.errors).toHaveLength(1);
     expect(prisma.post.update).not.toHaveBeenCalled();
     expect(mirrorThreadsFromPost).not.toHaveBeenCalled();
+  });
+
+  it("caches credential failures per brand across posts and sets maxDuration to 300", async () => {
+    expect(maxDuration).toBe(300);
+    vi.mocked(prisma.post.findMany).mockResolvedValue([
+      published,
+      { ...published, id: "post_2", threadsId: "t2" },
+    ] as never);
+    vi.mocked(getFreshBrandCredentials).mockRejectedValue(new Error("Token expired"));
+
+    const body = await (await GET(new NextRequest("http://localhost/api/cron/fetch-metrics"))).json();
+
+    expect(getFreshBrandCredentials).toHaveBeenCalledTimes(1);
+    expect(body.errors).toHaveLength(2);
+    expect(body.updated).toBe(0);
   });
 });
