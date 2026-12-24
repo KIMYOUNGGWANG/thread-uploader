@@ -1,4 +1,4 @@
-import type { Prisma } from "@prisma/client";
+import { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
 import { parseBrandConfig } from "@/types/brand";
 import type { ViralSourceError } from "@/types/viral";
@@ -14,7 +14,7 @@ import {
   type StoredBaseline,
 } from "./shorts-baseline";
 import { calculateShortsVelocity } from "./shorts-velocity";
-import { createYoutubeClient, YoutubeQuotaError, type YoutubeClient, type YoutubeVideo } from "./youtube-api";
+import { createYoutubeClient, YoutubeQuotaError, type YoutubeClient } from "./youtube-api";
 
 export const SHORTS_SOURCE = "youtube_shorts";
 
@@ -42,34 +42,51 @@ function parseRecord(raw: string | null | undefined): Record<string, unknown> {
   }
 }
 
-async function hasSnapshotThisHour(exampleId: string, now: Date): Promise<boolean> {
-  const hourStart = new Date(Math.floor(now.getTime() / HOUR_MS) * HOUR_MS);
-  const existing = await prisma.viralExampleSnapshot.findFirst({
-    where: { exampleId, capturedAt: { gte: hourStart } },
+type SnapshotInput = { exampleId: string; publishedAt: Date; rawMetrics: string; stats: Stats };
+type SnapshotPoint = { capturedAt: Date; views: number };
+
+async function loadRecentSnapshots(exampleIds: string[], now: Date): Promise<Map<string, SnapshotPoint[]>> {
+  const rows = await prisma.viralExampleSnapshot.findMany({
+    where: { exampleId: { in: exampleIds }, capturedAt: { gte: new Date(now.getTime() - VELOCITY_WINDOW_MS) } },
+    select: { exampleId: true, capturedAt: true, views: true },
   });
-  return Boolean(existing);
+  const byExample = new Map<string, SnapshotPoint[]>();
+  for (const row of rows) byExample.set(row.exampleId, [...(byExample.get(row.exampleId) ?? []), row]);
+  return byExample;
 }
 
-async function refreshVelocity(exampleId: string, publishedAt: Date, now: Date, views: number): Promise<void> {
-  const snapshots = await prisma.viralExampleSnapshot.findMany({
-    where: { exampleId, capturedAt: { gte: new Date(now.getTime() - VELOCITY_WINDOW_MS) } },
-    orderBy: { capturedAt: "asc" },
-  });
+function scoreValues({ exampleId, publishedAt, rawMetrics, stats }: SnapshotInput, snapshots: SnapshotPoint[], now: Date) {
   const { velocity, windowHours } = calculateShortsVelocity({ snapshots, publishedAt, now });
-  const row = await prisma.viralExample.findUnique({ where: { id: exampleId }, select: { rawMetrics: true } });
-  const record = parseRecord(row?.rawMetrics);
+  const record = parseRecord(rawMetrics);
   const median = readStoredBaseline(record)?.channelMedianViews ?? null;
-  const { outlierRatio, viralScore } = computeOutlier(views, median);
-  const rawMetrics = JSON.stringify({ ...record, velocityWindowHours: windowHours, outlierRatio });
-  await prisma.viralExample.update({ where: { id: exampleId }, data: { velocityScore: velocity, viralScore, rawMetrics } });
+  const { outlierRatio, viralScore } = computeOutlier(stats.views, median);
+  const nextMetrics = JSON.stringify({ ...record, velocityWindowHours: windowHours, outlierRatio });
+  return Prisma.sql`(${exampleId}::text, ${velocity}::integer, ${viralScore}::integer, ${nextMetrics}::text)`;
 }
 
-export async function recordSnapshot(exampleId: string, stats: Stats, publishedAt: Date, now: Date): Promise<void> {
-  if (!(await hasSnapshotThisHour(exampleId, now))) {
-    const { views, likes, comments } = stats;
-    await prisma.viralExampleSnapshot.create({ data: { exampleId, capturedAt: now, views, likes, comments } });
+// Three queries per batch, not five per video: functions run in iad1 and the database is in Sydney with
+// connection_limit=1, so ~70 videos took over 300s and nearly every hourly run timed out (2026-12-04..24).
+async function recordSnapshots(inputs: SnapshotInput[], now: Date): Promise<void> {
+  if (inputs.length === 0) return;
+  const recent = await loadRecentSnapshots(inputs.map((input) => input.exampleId), now);
+  const hourStart = Math.floor(now.getTime() / HOUR_MS) * HOUR_MS;
+  const due = inputs.filter(({ exampleId }) => !recent.get(exampleId)?.some((s) => s.capturedAt.getTime() >= hourStart));
+  if (due.length > 0) {
+    await prisma.viralExampleSnapshot.createMany({
+      data: due.map(({ exampleId, stats: { views, likes, comments } }) => ({ exampleId, capturedAt: now, views, likes, comments })),
+      skipDuplicates: true,
+    });
+    for (const { exampleId, stats } of due) {
+      recent.set(exampleId, [...(recent.get(exampleId) ?? []), { capturedAt: now, views: stats.views }]);
+    }
   }
-  await refreshVelocity(exampleId, publishedAt, now, stats.views);
+  const values = inputs.map((input) => scoreValues(input, recent.get(input.exampleId) ?? [], now));
+  await prisma.$executeRaw`
+    UPDATE "ViralExample" AS e
+    SET "velocityScore" = v.velocity, "viralScore" = v.viral, "rawMetrics" = v.metrics
+    FROM (VALUES ${Prisma.join(values)}) AS v(id, velocity, viral, metrics)
+    WHERE e.id = v.id
+  `;
 }
 
 async function buildRawMetrics(where: Prisma.ViralExampleWhereUniqueInput, c: ShortsCandidate, now: Date): Promise<string> {
@@ -105,7 +122,7 @@ function createData(brandId: string, c: ShortsCandidate, now: Date) {
   };
 }
 
-export async function saveShortsCandidate(brandId: string, c: ShortsCandidate, now: Date): Promise<void> {
+async function upsertCandidate(brandId: string, c: ShortsCandidate, now: Date): Promise<SnapshotInput> {
   const where = { brandId_source_sourceKey: { brandId, source: SHORTS_SOURCE, sourceKey: c.videoId } };
   const rawMetrics = await buildRawMetrics(where, c, now);
   // Slice by code point: a UTF-16 slice can split an emoji, and a lone surrogate makes the upsert fail.
@@ -116,7 +133,8 @@ export async function saveShortsCandidate(brandId: string, c: ShortsCandidate, n
     create: { ...shared, ...createData(brandId, c, now) },
     update: shared,
   });
-  await recordSnapshot(example.id, { views: c.views, likes: c.likes, comments: c.comments }, c.publishedAt, now);
+  const stats = { views: c.views, likes: c.likes, comments: c.comments };
+  return { exampleId: example.id, publishedAt: c.publishedAt, rawMetrics, stats };
 }
 
 export async function discoverShorts(brandId: string, now: Date = new Date()) {
@@ -149,21 +167,25 @@ async function baselinePass({ client, ...rest }: Omit<BaselineInput, "client"> &
   return { errors, quotaUsed: client.quotaUsed - before };
 }
 
-async function saveCandidates(brandId: string, candidates: ShortsCandidate[], now: Date) {
+export async function saveCandidates(brandId: string, candidates: ShortsCandidate[], now: Date) {
   const errors: ViralSourceError[] = [];
-  let saved = 0;
+  const saved: SnapshotInput[] = [];
   for (const candidate of candidates) {
     try {
-      await saveShortsCandidate(brandId, candidate, now);
-      saved++;
+      saved.push(await upsertCandidate(brandId, candidate, now));
     } catch (error) {
       errors.push(toSourceError(`save:${candidate.videoId}`, error));
     }
   }
-  return { saved, errors };
+  try {
+    await recordSnapshots(saved, now);
+  } catch (error) {
+    errors.push(toSourceError("snapshot", error));
+  }
+  return { saved: saved.length, errors };
 }
 
-type SnapshotExample = { id: string; sourceKey: string; publishedAt: Date };
+type SnapshotExample = { id: string; sourceKey: string; publishedAt: Date; rawMetrics: string };
 
 function toSourceError(source: string, error: unknown): ViralSourceError {
   return { adapter: SHORTS_SOURCE, source, message: error instanceof Error ? error.message : "unknown error" };
@@ -176,19 +198,6 @@ function groupByKey(examples: SnapshotExample[]): Map<string, SnapshotExample[]>
   return groups;
 }
 
-async function snapshotRows(rows: SnapshotExample[], video: YoutubeVideo, now: Date, errors: ViralSourceError[]): Promise<number> {
-  let count = 0;
-  for (const example of rows) {
-    try {
-      await recordSnapshot(example.id, video, example.publishedAt, now);
-      count++;
-    } catch (error) {
-      errors.push(toSourceError("snapshot", error));
-    }
-  }
-  return count;
-}
-
 async function snapshotChunk(
   client: YoutubeClient,
   keys: string[],
@@ -196,17 +205,18 @@ async function snapshotChunk(
   now: Date,
   errors: ViralSourceError[]
 ): Promise<number> {
-  let videos: YoutubeVideo[];
   try {
-    videos = await client.listVideos(keys);
+    const videos = await client.listVideos(keys);
+    const inputs = videos.flatMap((video) =>
+      (groups.get(video.id) ?? []).map(({ id, publishedAt, rawMetrics }) => ({ exampleId: id, publishedAt, rawMetrics, stats: video })),
+    );
+    await recordSnapshots(inputs, now);
+    return inputs.length;
   } catch (error) {
     if (error instanceof YoutubeQuotaError) throw error;
     errors.push(toSourceError("snapshot", error));
     return 0;
   }
-  let count = 0;
-  for (const video of videos) count += await snapshotRows(groups.get(video.id) ?? [], video, now, errors);
-  return count;
 }
 
 export async function snapshotShorts(now: Date = new Date()) {
@@ -214,7 +224,7 @@ export async function snapshotShorts(now: Date = new Date()) {
   if (!client) return { snapshots: 0, quotaUsed: 0, errors: [AUTH_ERROR] };
   const rows = await prisma.viralExample.findMany({
     where: { source: SHORTS_SOURCE, publishedAt: { gte: new Date(now.getTime() - SNAPSHOT_WINDOW_MS) } },
-    select: { id: true, sourceKey: true, publishedAt: true },
+    select: { id: true, sourceKey: true, publishedAt: true, rawMetrics: true },
   });
   const examples = rows.flatMap((r) => (r.publishedAt ? [{ ...r, publishedAt: r.publishedAt }] : []));
   const errors: ViralSourceError[] = [];

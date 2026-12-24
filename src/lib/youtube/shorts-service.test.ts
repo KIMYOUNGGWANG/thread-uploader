@@ -4,7 +4,8 @@ vi.mock("@/lib/prisma", () => ({
   prisma: {
     brand: { findUnique: vi.fn() },
     viralExample: { upsert: vi.fn(), findUnique: vi.fn(), findMany: vi.fn(), update: vi.fn(), deleteMany: vi.fn() },
-    viralExampleSnapshot: { findFirst: vi.fn(), create: vi.fn(), findMany: vi.fn() },
+    viralExampleSnapshot: { createMany: vi.fn(), findMany: vi.fn() },
+    $executeRaw: vi.fn(),
   },
 }));
 
@@ -21,7 +22,7 @@ import {
   SHORTS_SOURCE,
   cleanupShorts,
   discoverShorts,
-  saveShortsCandidate,
+  saveCandidates,
   snapshotShorts,
   updateChannelBaselines,
 } from "./shorts-service";
@@ -51,8 +52,18 @@ type Fn = ReturnType<typeof vi.fn>;
 const db = prisma as unknown as {
   brand: { findUnique: Fn };
   viralExample: Record<"upsert" | "findUnique" | "findMany" | "update" | "deleteMany", Fn>;
-  viralExampleSnapshot: Record<"findFirst" | "create" | "findMany", Fn>;
+  viralExampleSnapshot: Record<"createMany" | "findMany", Fn>;
+  $executeRaw: Fn;
 };
+
+// Rows of the batched score UPDATE: (id, velocityScore, viralScore, rawMetrics) per VALUES tuple.
+function scoreUpdates(call = 0) {
+  const { values } = db.$executeRaw.mock.calls[call][1] as { values: unknown[] };
+  return Array.from({ length: values.length / 4 }, (_, i) => {
+    const [id, velocityScore, viralScore, rawMetrics] = values.slice(i * 4, i * 4 + 4);
+    return { id, velocityScore, viralScore, rawMetrics: JSON.parse(rawMetrics as string) as Record<string, unknown> };
+  });
+}
 
 function upsertArgs(): { where: unknown; create: Record<string, unknown>; update: Record<string, unknown> } {
   return db.viralExample.upsert.mock.calls[0][0];
@@ -67,37 +78,32 @@ beforeEach(async () => {
   db.viralExample.upsert.mockResolvedValue({ id: "ex1", rawMetrics: "{}" });
   db.viralExample.findMany.mockResolvedValue([]);
   db.viralExample.deleteMany.mockResolvedValue({ count: 0 });
-  db.viralExampleSnapshot.findFirst.mockResolvedValue(null);
   db.viralExampleSnapshot.findMany.mockResolvedValue([]);
 });
 
-describe("saveShortsCandidate", () => {
+describe("saveCandidates", () => {
   const baseline = { baselineStatus: "measured", channelMedianViews: 250, baselineSampleSize: 12, baselineComputedAt: "2026-10-21T00:00:00.000Z" };
 
   it("carries the stored baseline through a re-save (regression: merge used to drop it)", async () => {
     db.viralExample.findUnique.mockResolvedValue({ rawMetrics: JSON.stringify({ firstSeenAt: "old", ...baseline }) });
-    await saveShortsCandidate("b1", candidate, NOW);
+    await saveCandidates("b1", [candidate], NOW);
     expect(JSON.parse(upsertArgs().update.rawMetrics as string)).toMatchObject(baseline);
   });
 
   it("rewrites outlierRatio and viralScore from the snapshot views", async () => {
     db.viralExample.findUnique.mockResolvedValue({ rawMetrics: JSON.stringify(baseline) });
-    await saveShortsCandidate("b1", candidate, NOW);
-    const call = db.viralExample.update.mock.calls[0][0];
-    expect(call.data.viralScore).toBe(400);
-    expect(JSON.parse(call.data.rawMetrics).outlierRatio).toBe(4);
+    await saveCandidates("b1", [candidate], NOW);
+    expect(scoreUpdates()[0]).toMatchObject({ viralScore: 400, rawMetrics: { outlierRatio: 4 } });
   });
 
   it("writes viralScore 0 and outlierRatio null when there is no baseline", async () => {
     db.viralExample.findUnique.mockResolvedValue({ rawMetrics: "not json" });
-    await saveShortsCandidate("b1", candidate, NOW);
-    const call = db.viralExample.update.mock.calls[0][0];
-    expect(call.data.viralScore).toBe(0);
-    expect(JSON.parse(call.data.rawMetrics).outlierRatio).toBeNull();
+    await saveCandidates("b1", [candidate], NOW);
+    expect(scoreUpdates()[0]).toMatchObject({ viralScore: 0, rawMetrics: { outlierRatio: null } });
   });
 
   it("creates the example with firstSeenAt and one snapshot on first save", async () => {
-    await saveShortsCandidate("b1", candidate, NOW);
+    await saveCandidates("b1", [candidate], NOW);
     const { where, create } = upsertArgs();
     expect(where).toEqual({ brandId_source_sourceKey: { brandId: "b1", source: SHORTS_SOURCE, sourceKey: "vid1" } });
     expect(create).toMatchObject({
@@ -121,14 +127,15 @@ describe("saveShortsCandidate", () => {
       searchRank: 3,
       keywordHits: 2,
     });
-    expect(db.viralExampleSnapshot.create).toHaveBeenCalledWith({
-      data: { exampleId: "ex1", capturedAt: NOW, views: 1000, likes: 10, comments: 2 },
+    expect(db.viralExampleSnapshot.createMany).toHaveBeenCalledWith({
+      data: [{ exampleId: "ex1", capturedAt: NOW, views: 1000, likes: 10, comments: 2 }],
+      skipDuplicates: true,
     });
   });
 
   it("never splits an emoji when truncating the description to 300 characters", async () => {
     const description = `${"d".repeat(299)}🔮${"x".repeat(10)}`;
-    await saveShortsCandidate("b1", { ...candidate, description }, NOW);
+    await saveCandidates("b1", [{ ...candidate, description }], NOW);
     const content = upsertArgs().create.content as string;
     expect(content).toBe(`제목\n${"d".repeat(299)}🔮`);
     expect(content.isWellFormed()).toBe(true);
@@ -136,7 +143,7 @@ describe("saveShortsCandidate", () => {
 
   it("keeps firstSeenAt and discoveredAt on the second save", async () => {
     db.viralExample.findUnique.mockResolvedValue({ rawMetrics: JSON.stringify({ firstSeenAt: "old", timesSeen: 1 }) });
-    await saveShortsCandidate("b1", candidate, NOW);
+    await saveCandidates("b1", [candidate], NOW);
     const { update } = upsertArgs();
     expect(update).not.toHaveProperty("discoveredAt");
     expect(JSON.parse(update.rawMetrics as string)).toMatchObject({ firstSeenAt: "old", timesSeen: 2 });
@@ -144,33 +151,27 @@ describe("saveShortsCandidate", () => {
   });
 
   it("skips snapshot already captured this hour", async () => {
-    db.viralExampleSnapshot.findFirst.mockResolvedValue({ id: "s1" });
-    await expect(saveShortsCandidate("b1", candidate, NOW)).resolves.toBeUndefined();
-    expect(db.viralExampleSnapshot.findFirst).toHaveBeenCalledWith({
-      where: { exampleId: "ex1", capturedAt: { gte: new Date("2026-10-22T10:00:00.000Z") } },
-    });
-    expect(db.viralExampleSnapshot.create).not.toHaveBeenCalled();
+    db.viralExampleSnapshot.findMany.mockResolvedValue([{ exampleId: "ex1", capturedAt: new Date("2026-10-22T10:00:00.000Z"), views: 900 }]);
+    expect(await saveCandidates("b1", [candidate], NOW)).toEqual({ saved: 1, errors: [] });
+    expect(db.viralExampleSnapshot.createMany).not.toHaveBeenCalled();
+    expect(scoreUpdates()).toHaveLength(1);
   });
 
   it("writes velocityScore and rawMetrics.velocityWindowHours after snapshot", async () => {
     db.viralExample.findUnique.mockResolvedValue({ rawMetrics: JSON.stringify({ firstSeenAt: "x", llmAnalyzedAt: "y" }) });
-    db.viralExampleSnapshot.findMany.mockResolvedValue([
-      { capturedAt: new Date(NOW.getTime() - 2 * HOUR), views: 400 },
-      { capturedAt: NOW, views: 1000 },
-    ]);
-    await saveShortsCandidate("b1", candidate, NOW);
+    db.viralExampleSnapshot.findMany.mockResolvedValue([{ exampleId: "ex1", capturedAt: new Date(NOW.getTime() - 2 * HOUR), views: 400 }]);
+    await saveCandidates("b1", [candidate], NOW);
     expect(db.viralExampleSnapshot.findMany).toHaveBeenCalledWith({
-      where: { exampleId: "ex1", capturedAt: { gte: new Date(NOW.getTime() - 6 * HOUR) } },
-      orderBy: { capturedAt: "asc" },
+      where: { exampleId: { in: ["ex1"] }, capturedAt: { gte: new Date(NOW.getTime() - 6 * HOUR) } },
+      select: { exampleId: true, capturedAt: true, views: true },
     });
-    const call = db.viralExample.update.mock.calls[0][0];
-    expect(call.where).toEqual({ id: "ex1" });
-    expect(call.data.velocityScore).toBe(300);
-    expect(JSON.parse(call.data.rawMetrics)).toMatchObject({
-      velocityWindowHours: 2,
-      firstSeenAt: "x",
-      llmAnalyzedAt: "y",
-    });
+    expect(scoreUpdates()).toEqual([
+      expect.objectContaining({
+        id: "ex1",
+        velocityScore: 300,
+        rawMetrics: expect.objectContaining({ velocityWindowHours: 2, firstSeenAt: "x", llmAnalyzedAt: "y" }),
+      }),
+    ]);
   });
 });
 
@@ -182,7 +183,7 @@ describe("discoverShorts", () => {
     expect(result).toMatchObject({ discovered: 0, saved: 0, quotaUsed: 0 });
     expect(result.errors[0]).toMatchObject({ adapter: "youtube_shorts", source: "auth" });
     expect(db.viralExample.upsert).not.toHaveBeenCalled();
-    expect(db.viralExampleSnapshot.create).not.toHaveBeenCalled();
+    expect(db.viralExampleSnapshot.createMany).not.toHaveBeenCalled();
   });
 
   it("runs the baseline pass with the same client and adds its quota", async () => {
@@ -203,8 +204,8 @@ describe("discoverShorts", () => {
   });
 });
 
-function row(id: string, sourceKey: string) {
-  return { id, sourceKey, publishedAt: new Date(NOW.getTime() - HOUR) };
+function row(id: string, sourceKey: string, rawMetrics = "{}") {
+  return { id, sourceKey, publishedAt: new Date(NOW.getTime() - HOUR), rawMetrics };
 }
 
 function video(id: string): YoutubeVideo {
@@ -219,35 +220,44 @@ function stubClient(listVideos: Fn) {
 describe("snapshotShorts error isolation and grouping", () => {
   it("records a chunk error and still snapshots the next chunk", async () => {
     db.viralExample.findMany.mockResolvedValue(Array.from({ length: 51 }, (_, i) => row(`e${i}`, `v${i}`)));
-    db.viralExample.findUnique.mockResolvedValue({ rawMetrics: "{}" });
     const listVideos = vi.fn().mockRejectedValueOnce(new Error("503")).mockResolvedValueOnce([video("v50")]);
     stubClient(listVideos);
     const result = await snapshotShorts(NOW);
     expect(result.errors).toEqual([{ adapter: "youtube_shorts", source: "snapshot", message: "503" }]);
     expect(result.snapshots).toBe(1);
-    expect(db.viralExampleSnapshot.create).toHaveBeenCalledTimes(1);
-    expect(db.viralExampleSnapshot.create.mock.calls[0][0].data.exampleId).toBe("e50");
+    expect(db.viralExampleSnapshot.createMany).toHaveBeenCalledTimes(1);
+    expect(scoreUpdates().map((u) => u.id)).toEqual(["e50"]);
   });
 
-  it("records a row error and continues with the next row", async () => {
-    db.viralExample.findMany.mockResolvedValue([row("e1", "v1"), row("e2", "v2")]);
-    db.viralExample.findUnique.mockResolvedValue({ rawMetrics: "{}" });
-    db.viralExampleSnapshot.create.mockRejectedValueOnce(new Error("db down"));
-    stubClient(vi.fn().mockResolvedValue([video("v1"), video("v2")]));
+  it("records a database error and still snapshots the next chunk", async () => {
+    db.viralExample.findMany.mockResolvedValue(Array.from({ length: 51 }, (_, i) => row(`e${i}`, `v${i}`)));
+    db.viralExampleSnapshot.createMany.mockRejectedValueOnce(new Error("db down"));
+    stubClient(vi.fn(async (ids: string[]) => ids.map(video)));
     const result = await snapshotShorts(NOW);
     expect(result.snapshots).toBe(1);
     expect(result.errors).toEqual([{ adapter: "youtube_shorts", source: "snapshot", message: "db down" }]);
   });
 
+  // 2026-12-24: 71 videos at five sequential queries each ran past the 300s limit on every hourly run.
+  it("uses three queries for a whole chunk instead of several per video", async () => {
+    db.viralExample.findMany.mockResolvedValue(Array.from({ length: 50 }, (_, i) => row(`e${i}`, `v${i}`)));
+    stubClient(vi.fn(async (ids: string[]) => ids.map(video)));
+    expect((await snapshotShorts(NOW)).snapshots).toBe(50);
+    expect(db.viralExampleSnapshot.findMany).toHaveBeenCalledTimes(1);
+    expect(db.viralExampleSnapshot.createMany).toHaveBeenCalledTimes(1);
+    expect(db.$executeRaw).toHaveBeenCalledTimes(1);
+    expect(scoreUpdates()).toHaveLength(50);
+    expect(db.viralExample.findUnique).not.toHaveBeenCalled();
+    expect(db.viralExample.update).not.toHaveBeenCalled();
+  });
+
   it("snapshots every row sharing a sourceKey and requests the id once", async () => {
     db.viralExample.findMany.mockResolvedValue([row("e1", "same"), row("e2", "same")]);
-    db.viralExample.findUnique.mockResolvedValue({ rawMetrics: "{}" });
     const listVideos = vi.fn().mockResolvedValue([video("same")]);
     stubClient(listVideos);
     const result = await snapshotShorts(NOW);
     expect(listVideos).toHaveBeenCalledWith(["same"]);
-    const ids = db.viralExampleSnapshot.create.mock.calls.map((c) => c[0].data.exampleId);
-    expect(ids).toEqual(["e1", "e2"]);
+    expect(scoreUpdates().map((u) => u.id)).toEqual(["e1", "e2"]);
     expect(result.snapshots).toBe(2);
   });
 
@@ -287,13 +297,13 @@ describe("discoverShorts save isolation", () => {
 
 describe("snapshotShorts", () => {
   it("refreshes the ratio on hourly snapshots without extra API calls", async () => {
-    db.viralExample.findMany.mockResolvedValue([row("e1", "v1")]);
-    db.viralExample.findUnique.mockResolvedValue({ rawMetrics: JSON.stringify({ baselineStatus: "measured", channelMedianViews: 5, baselineSampleSize: 6, baselineComputedAt: "x" }) });
+    const baseline = { baselineStatus: "measured", channelMedianViews: 5, baselineSampleSize: 6, baselineComputedAt: "x" };
+    db.viralExample.findMany.mockResolvedValue([row("e1", "v1", JSON.stringify(baseline))]);
     const listVideos = vi.fn().mockResolvedValue([video("v1")]);
     stubClient(listVideos);
     await snapshotShorts(NOW);
     expect(listVideos).toHaveBeenCalledTimes(1);
-    expect(db.viralExample.update.mock.calls[0][0].data.viralScore).toBe(200);
+    expect(scoreUpdates()[0].viralScore).toBe(200);
   });
 
   it("only reads youtube_shorts examples published within 72h", async () => {
@@ -301,7 +311,7 @@ describe("snapshotShorts", () => {
     await snapshotShorts(NOW);
     expect(db.viralExample.findMany).toHaveBeenCalledWith({
       where: { source: "youtube_shorts", publishedAt: { gte: new Date(NOW.getTime() - 72 * HOUR) } },
-      select: { id: true, sourceKey: true, publishedAt: true },
+      select: { id: true, sourceKey: true, publishedAt: true, rawMetrics: true },
     });
   });
 
