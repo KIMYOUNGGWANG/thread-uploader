@@ -59,7 +59,7 @@ function warmupTemplates(language: string | undefined, slug: string): readonly s
 
 type UnpublishableQueue = { qualityBlocked: number; awaitingReview: number; scheduledLater: number };
 
-// Refill counts PENDING + NEEDS_REVIEW (under 48h old) as backlog, so a queue that is empty here can look full there.
+// Refill counts NEEDS_REVIEW (under 48h old) as backlog, so a queue that is empty here can look full there.
 // Naming why it is empty keeps that deadlock visible in the run log (Global sat idle 2026-10-16..21 as "no_pending").
 async function countUnpublishableQueue(brandId: string, now: Date): Promise<UnpublishableQueue> {
   const [qualityBlocked, awaitingReview, scheduledLater] = await Promise.all([
@@ -126,6 +126,7 @@ export async function GET(request: NextRequest) {
 
   const published: { brandId: string; brandName: string; postId: string; threadsId: string }[] = [];
   const skipped: { brandId: string; brandName: string; reason: string }[] = [];
+  let heldQueueStalled = false;
 
   for (const brand of brands) {
     try {
@@ -311,7 +312,10 @@ export async function GET(request: NextRequest) {
             brandName: brand.name,
           });
         }
-        skipped.push({ brandId: brand.id, brandName: brand.name, reason: emptyQueueReason(queue) });
+        const reason = emptyQueueReason(queue);
+        // Held drafts left with nothing published for a day: someone forgot to release them (cosmicpath, 2026-12-10..24).
+        if (reason === "quality_blocked" && publishedLast24h === 0) heldQueueStalled = true;
+        skipped.push({ brandId: brand.id, brandName: brand.name, reason });
         continue;
       }
 
@@ -442,8 +446,8 @@ export async function GET(request: NextRequest) {
     }
   }
 
-  // Every other skip reason is a deliberate no-op. ALERT_WEBHOOK_URL is unset in production, so a non-2xx answer
-  // (red GitHub Actions run + email, see cron.yml) is the alert that reaches someone; the body still lists what published.
-  const failed = skipped.some((entry) => PUBLISH_FAILURE_REASONS.has(entry.reason));
+  // Every other skip reason is a deliberate no-op, except a held queue that has published nothing for 24h.
+  // ALERT_WEBHOOK_URL is unset in production, so a non-2xx answer (red GitHub Actions run + email, see cron.yml) is the alert that reaches someone; the body still lists what published.
+  const failed = heldQueueStalled || skipped.some((entry) => PUBLISH_FAILURE_REASONS.has(entry.reason));
   return NextResponse.json({ published, skipped }, { status: failed ? 500 : 200 });
 }

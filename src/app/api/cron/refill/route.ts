@@ -17,9 +17,11 @@ const NOT_PROMO_VIDEO = { OR: [{ formulaId: null }, { NOT: { formulaId: { starts
 // A draft left in review this long is abandoned, not backlog. On 2026-11-05 cosmicpath-global held 7 drafts from
 // 11-01/02 that nobody reviewed against a target of 4, so every refill returned backlog_full and the brand stopped publishing.
 const REVIEW_STALE_MS = 48 * 60 * 60 * 1000;
+// PENDING counts only when the publish cron can pick it (qualityPass true). From 2026-12-10 cosmicpath's 12 held drafts
+// (qualityPass false) filled a target of 10, so nothing was published and nothing new was generated for two weeks.
 const backlogWhere = (now: Date) => ({
   OR: [
-    { status: "PENDING" },
+    { status: "PENDING", qualityPass: true },
     { status: "NEEDS_REVIEW", createdAt: { gte: new Date(now.getTime() - REVIEW_STALE_MS) }, ...NOT_PROMO_VIDEO },
   ],
 });
