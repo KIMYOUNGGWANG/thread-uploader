@@ -89,9 +89,8 @@ async function recordSnapshots(inputs: SnapshotInput[], now: Date): Promise<void
   `;
 }
 
-async function buildRawMetrics(where: Prisma.ViralExampleWhereUniqueInput, c: ShortsCandidate, now: Date): Promise<string> {
-  const existing = await prisma.viralExample.findUnique({ where, select: { rawMetrics: true } });
-  const previous = parseRecord(existing?.rawMetrics);
+function buildRawMetrics(existingRaw: string | null, c: ShortsCandidate, now: Date): string {
+  const previous = parseRecord(existingRaw);
   const firstSeenAt = previous.firstSeenAt ?? now.toISOString();
   // mergeStoredRawMetrics replaces keys with incoming values, so carry the stored baseline in explicitly.
   const baseline = Object.fromEntries(BASELINE_KEYS.filter((k) => k in previous).map((k) => [k, previous[k]]));
@@ -105,7 +104,7 @@ async function buildRawMetrics(where: Prisma.ViralExampleWhereUniqueInput, c: Sh
     searchRank: c.searchRank,
     keywordHits: c.keywordHits,
   };
-  return JSON.stringify(mergeStoredRawMetrics(existing?.rawMetrics ?? null, incoming).merged);
+  return JSON.stringify(mergeStoredRawMetrics(existingRaw, incoming).merged);
 }
 
 function createData(brandId: string, c: ShortsCandidate, now: Date) {
@@ -122,19 +121,55 @@ function createData(brandId: string, c: ShortsCandidate, now: Date) {
   };
 }
 
-async function upsertCandidate(brandId: string, c: ShortsCandidate, now: Date): Promise<SnapshotInput> {
-  const where = { brandId_source_sourceKey: { brandId, source: SHORTS_SOURCE, sourceKey: c.videoId } };
-  const rawMetrics = await buildRawMetrics(where, c, now);
-  // Slice by code point: a UTF-16 slice can split an emoji, and a lone surrogate makes the upsert fail.
+function sharedData(c: ShortsCandidate, rawMetrics: string) {
+  // Slice by code point: a UTF-16 slice can split an emoji, and a lone surrogate makes the write fail.
   const content = `${c.title}\n${Array.from(c.description).slice(0, 300).join("")}`;
-  const shared = { views: c.views, likes: c.likes, replies: c.comments, content, country: c.country, rawMetrics };
-  const example = await prisma.viralExample.upsert({
-    where,
-    create: { ...shared, ...createData(brandId, c, now) },
-    update: shared,
+  return { views: c.views, likes: c.likes, replies: c.comments, content, country: c.country, rawMetrics };
+}
+
+async function updateExamples(rows: Array<{ id: string; data: ReturnType<typeof sharedData> }>): Promise<void> {
+  const values = rows.map(({ id, data: d }) =>
+    Prisma.sql`(${id}::text, ${d.content}::text, ${d.country}::text, ${d.views}::integer, ${d.likes}::integer, ${d.replies}::integer, ${d.rawMetrics}::text)`,
+  );
+  await prisma.$executeRaw`
+    UPDATE "ViralExample" AS e
+    SET content = v.content, country = v.country, views = v.views, likes = v.likes, replies = v.replies, "rawMetrics" = v.metrics
+    FROM (VALUES ${Prisma.join(values)}) AS v(id, content, country, views, likes, replies, metrics)
+    WHERE e.id = v.id
+  `;
+}
+
+// Batched like recordSnapshots: two queries per video left discover at 292s of its 300s limit (74 videos, 2026-12-24).
+async function upsertCandidates(brandId: string, candidates: ShortsCandidate[], now: Date): Promise<SnapshotInput[]> {
+  const existing = await prisma.viralExample.findMany({
+    where: { brandId, source: SHORTS_SOURCE, sourceKey: { in: candidates.map((c) => c.videoId) } },
+    select: { id: true, sourceKey: true, rawMetrics: true },
   });
-  const stats = { views: c.views, likes: c.likes, comments: c.comments };
-  return { exampleId: example.id, publishedAt: c.publishedAt, rawMetrics, stats };
+  const stored = new Map(existing.map((row) => [row.sourceKey, row]));
+  const ids = new Map(existing.map((row) => [row.sourceKey, row.id]));
+  const rows = candidates.map((c) => ({ c, data: sharedData(c, buildRawMetrics(stored.get(c.videoId)?.rawMetrics ?? null, c, now)) }));
+
+  const updates = rows.flatMap(({ c, data }) => {
+    const id = ids.get(c.videoId);
+    return id ? [{ id, data }] : [];
+  });
+  if (updates.length > 0) await updateExamples(updates);
+
+  const creates = rows.filter(({ c }) => !ids.has(c.videoId));
+  if (creates.length > 0) {
+    const created = await prisma.viralExample.createManyAndReturn({
+      data: creates.map(({ c, data }) => ({ ...data, ...createData(brandId, c, now) })),
+      select: { id: true, sourceKey: true },
+      skipDuplicates: true,
+    });
+    for (const { id, sourceKey } of created) ids.set(sourceKey, id);
+  }
+
+  return rows.flatMap(({ c, data: { rawMetrics } }) => {
+    const exampleId = ids.get(c.videoId);
+    const stats = { views: c.views, likes: c.likes, comments: c.comments };
+    return exampleId ? [{ exampleId, publishedAt: c.publishedAt, rawMetrics, stats }] : [];
+  });
 }
 
 export async function discoverShorts(brandId: string, now: Date = new Date()) {
@@ -170,11 +205,19 @@ async function baselinePass({ client, ...rest }: Omit<BaselineInput, "client"> &
 export async function saveCandidates(brandId: string, candidates: ShortsCandidate[], now: Date) {
   const errors: ViralSourceError[] = [];
   const saved: SnapshotInput[] = [];
-  for (const candidate of candidates) {
+  for (let i = 0; i < candidates.length; i += ID_CHUNK) {
+    const batch = candidates.slice(i, i + ID_CHUNK);
     try {
-      saved.push(await upsertCandidate(brandId, candidate, now));
-    } catch (error) {
-      errors.push(toSourceError(`save:${candidate.videoId}`, error));
+      saved.push(...(await upsertCandidates(brandId, batch, now)));
+    } catch {
+      // One bad row fails the whole statement: retry one by one so the others are saved and the bad one is reported.
+      for (const candidate of batch) {
+        try {
+          saved.push(...(await upsertCandidates(brandId, [candidate], now)));
+        } catch (error) {
+          errors.push(toSourceError(`save:${candidate.videoId}`, error));
+        }
+      }
     }
   }
   try {
@@ -329,22 +372,27 @@ async function resolveTargets(byChannel: Map<string, BaselineRow[]>, input: Base
   return state.targets;
 }
 
-async function writeBaseline(row: BaselineRow, target: StoredBaseline): Promise<void> {
-  if (BASELINE_KEYS.every((k) => row.record[k] === target[k])) return;
+function baselineValues(row: BaselineRow, target: StoredBaseline): Prisma.Sql[] {
+  if (BASELINE_KEYS.every((k) => row.record[k] === target[k])) return [];
   const { outlierRatio, viralScore } = computeOutlier(row.views ?? 0, target.channelMedianViews);
   const rawMetrics = JSON.stringify({ ...row.record, ...target, outlierRatio });
-  await prisma.viralExample.update({ where: { id: row.id }, data: { rawMetrics, viralScore } });
+  return [Prisma.sql`(${row.id}::text, ${viralScore}::integer, ${rawMetrics}::text)`];
 }
 
 async function writeBaselines(byChannel: Map<string, BaselineRow[]>, targets: Map<string, StoredBaseline>, errors: ViralSourceError[]) {
-  for (const [channelId, rows] of byChannel) {
-    const target = targets.get(channelId) ?? SKIPPED;
-    for (const row of rows) {
-      try {
-        await writeBaseline(row, target);
-      } catch (error) {
-        errors.push(toSourceError(`baseline:${channelId}`, error));
-      }
+  const values = [...byChannel].flatMap(([channelId, rows]) =>
+    rows.flatMap((row) => baselineValues(row, targets.get(channelId) ?? SKIPPED)),
+  );
+  for (let i = 0; i < values.length; i += ID_CHUNK) {
+    try {
+      await prisma.$executeRaw`
+        UPDATE "ViralExample" AS e
+        SET "viralScore" = v.viral, "rawMetrics" = v.metrics
+        FROM (VALUES ${Prisma.join(values.slice(i, i + ID_CHUNK))}) AS v(id, viral, metrics)
+        WHERE e.id = v.id
+      `;
+    } catch (error) {
+      errors.push(toSourceError("baseline", error));
     }
   }
 }
