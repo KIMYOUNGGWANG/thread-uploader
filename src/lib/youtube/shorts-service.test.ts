@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 vi.mock("@/lib/prisma", () => ({
   prisma: {
     brand: { findUnique: vi.fn() },
-    viralExample: { upsert: vi.fn(), findUnique: vi.fn(), findMany: vi.fn(), update: vi.fn(), deleteMany: vi.fn() },
+    viralExample: { createManyAndReturn: vi.fn(), findMany: vi.fn(), deleteMany: vi.fn() },
     viralExampleSnapshot: { createMany: vi.fn(), findMany: vi.fn() },
     $executeRaw: vi.fn(),
   },
@@ -51,22 +51,39 @@ const candidate: ShortsCandidate = {
 type Fn = ReturnType<typeof vi.fn>;
 const db = prisma as unknown as {
   brand: { findUnique: Fn };
-  viralExample: Record<"upsert" | "findUnique" | "findMany" | "update" | "deleteMany", Fn>;
+  viralExample: Record<"createManyAndReturn" | "findMany" | "deleteMany", Fn>;
   viralExampleSnapshot: Record<"createMany" | "findMany", Fn>;
   $executeRaw: Fn;
 };
 
-// Rows of the batched score UPDATE: (id, velocityScore, viralScore, rawMetrics) per VALUES tuple.
-function scoreUpdates(call = 0) {
-  const { values } = db.$executeRaw.mock.calls[call][1] as { values: unknown[] };
-  return Array.from({ length: values.length / 4 }, (_, i) => {
-    const [id, velocityScore, viralScore, rawMetrics] = values.slice(i * 4, i * 4 + 4);
-    return { id, velocityScore, viralScore, rawMetrics: JSON.parse(rawMetrics as string) as Record<string, unknown> };
-  });
+// Rows written by the batched UPDATE whose VALUES alias is `alias`, one object per tuple, in column order.
+function updatedRows(alias: string, columns: string[]): Array<Record<string, unknown> & { rawMetrics: Record<string, unknown> }> {
+  return db.$executeRaw.mock.calls
+    .filter(([strings]) => (strings as string[]).join("").includes(alias))
+    .flatMap(([, { values }]) =>
+      Array.from({ length: values.length / columns.length }, (_, i) => {
+        const tuple = columns.map((column, j) => [column, values[i * columns.length + j]]);
+        const written = Object.fromEntries(tuple) as Record<string, unknown>;
+        return { ...written, rawMetrics: JSON.parse(written.rawMetrics as string) as Record<string, unknown> };
+      }),
+    );
+}
+const scoreUpdates = () => updatedRows("v(id, velocity, viral, metrics)", ["id", "velocityScore", "viralScore", "rawMetrics"]);
+const baselineUpdates = () => updatedRows("v(id, viral, metrics)", ["id", "viralScore", "rawMetrics"]);
+const exampleUpdates = () =>
+  updatedRows("v(id, content, country, views, likes, replies, metrics)", ["id", "content", "country", "views", "likes", "replies", "rawMetrics"]);
+
+function createdRow(): Record<string, unknown> {
+  return db.viralExample.createManyAndReturn.mock.calls[0][0].data[0];
 }
 
-function upsertArgs(): { where: unknown; create: Record<string, unknown>; update: Record<string, unknown> } {
-  return db.viralExample.upsert.mock.calls[0][0];
+function storeExample(rawMetrics: string) {
+  db.viralExample.findMany.mockResolvedValue([{ id: "ex1", sourceKey: "vid1", rawMetrics }]);
+}
+
+// vid1 -> ex1
+async function createExamples({ data }: { data: Array<{ sourceKey: string }> }) {
+  return data.map(({ sourceKey }) => ({ id: sourceKey.replace("vid", "ex"), sourceKey }));
 }
 
 beforeEach(async () => {
@@ -75,7 +92,7 @@ beforeEach(async () => {
   vi.mocked(harvestShorts).mockImplementation(actual.harvestShorts);
   vi.mocked(createYoutubeClient).mockReturnValue({ listVideos: vi.fn().mockResolvedValue([]), quotaUsed: 0 } as never);
   vi.unstubAllEnvs();
-  db.viralExample.upsert.mockResolvedValue({ id: "ex1", rawMetrics: "{}" });
+  db.viralExample.createManyAndReturn.mockImplementation(createExamples);
   db.viralExample.findMany.mockResolvedValue([]);
   db.viralExample.deleteMany.mockResolvedValue({ count: 0 });
   db.viralExampleSnapshot.findMany.mockResolvedValue([]);
@@ -85,27 +102,30 @@ describe("saveCandidates", () => {
   const baseline = { baselineStatus: "measured", channelMedianViews: 250, baselineSampleSize: 12, baselineComputedAt: "2026-10-21T00:00:00.000Z" };
 
   it("carries the stored baseline through a re-save (regression: merge used to drop it)", async () => {
-    db.viralExample.findUnique.mockResolvedValue({ rawMetrics: JSON.stringify({ firstSeenAt: "old", ...baseline }) });
+    storeExample(JSON.stringify({ firstSeenAt: "old", ...baseline }));
     await saveCandidates("b1", [candidate], NOW);
-    expect(JSON.parse(upsertArgs().update.rawMetrics as string)).toMatchObject(baseline);
+    expect(exampleUpdates()[0].rawMetrics).toMatchObject(baseline);
   });
 
   it("rewrites outlierRatio and viralScore from the snapshot views", async () => {
-    db.viralExample.findUnique.mockResolvedValue({ rawMetrics: JSON.stringify(baseline) });
+    storeExample(JSON.stringify(baseline));
     await saveCandidates("b1", [candidate], NOW);
     expect(scoreUpdates()[0]).toMatchObject({ viralScore: 400, rawMetrics: { outlierRatio: 4 } });
   });
 
   it("writes viralScore 0 and outlierRatio null when there is no baseline", async () => {
-    db.viralExample.findUnique.mockResolvedValue({ rawMetrics: "not json" });
+    storeExample("not json");
     await saveCandidates("b1", [candidate], NOW);
     expect(scoreUpdates()[0]).toMatchObject({ viralScore: 0, rawMetrics: { outlierRatio: null } });
   });
 
   it("creates the example with firstSeenAt and one snapshot on first save", async () => {
     await saveCandidates("b1", [candidate], NOW);
-    const { where, create } = upsertArgs();
-    expect(where).toEqual({ brandId_source_sourceKey: { brandId: "b1", source: SHORTS_SOURCE, sourceKey: "vid1" } });
+    expect(db.viralExample.findMany).toHaveBeenCalledWith({
+      where: { brandId: "b1", source: SHORTS_SOURCE, sourceKey: { in: ["vid1"] } },
+      select: { id: true, sourceKey: true, rawMetrics: true },
+    });
+    const create = createdRow();
     expect(create).toMatchObject({
       brandId: "b1",
       source: "youtube_shorts",
@@ -136,18 +156,38 @@ describe("saveCandidates", () => {
   it("never splits an emoji when truncating the description to 300 characters", async () => {
     const description = `${"d".repeat(299)}🔮${"x".repeat(10)}`;
     await saveCandidates("b1", [{ ...candidate, description }], NOW);
-    const content = upsertArgs().create.content as string;
+    const content = createdRow().content as string;
     expect(content).toBe(`제목\n${"d".repeat(299)}🔮`);
     expect(content.isWellFormed()).toBe(true);
   });
 
   it("keeps firstSeenAt and discoveredAt on the second save", async () => {
-    db.viralExample.findUnique.mockResolvedValue({ rawMetrics: JSON.stringify({ firstSeenAt: "old", timesSeen: 1 }) });
+    storeExample(JSON.stringify({ firstSeenAt: "old", timesSeen: 1 }));
     await saveCandidates("b1", [candidate], NOW);
-    const { update } = upsertArgs();
-    expect(update).not.toHaveProperty("discoveredAt");
-    expect(JSON.parse(update.rawMetrics as string)).toMatchObject({ firstSeenAt: "old", timesSeen: 2 });
-    expect(Object.keys(update).sort()).toEqual(["content", "country", "likes", "rawMetrics", "replies", "views"]);
+    expect(db.viralExample.createManyAndReturn).not.toHaveBeenCalled();
+    expect(exampleUpdates()).toEqual([
+      {
+        id: "ex1",
+        content: `제목\n${"d".repeat(300)}`,
+        country: "KR",
+        views: 1000,
+        likes: 10,
+        replies: 2,
+        rawMetrics: expect.objectContaining({ firstSeenAt: "old", timesSeen: 2 }),
+      },
+    ]);
+  });
+
+  // 2026-12-24: 74 videos at two sequential queries each took 292s of the 300s limit.
+  it("saves a mixed batch of new and stored videos with one read, one update and one insert", async () => {
+    storeExample("{}");
+    const candidates = Array.from({ length: 50 }, (_, i) => ({ ...candidate, videoId: `vid${i + 1}` }));
+    expect(await saveCandidates("b1", candidates, NOW)).toEqual({ saved: 50, errors: [] });
+    expect(db.viralExample.findMany).toHaveBeenCalledTimes(1);
+    expect(db.viralExample.createManyAndReturn).toHaveBeenCalledTimes(1);
+    expect(exampleUpdates().map((u) => u.id)).toEqual(["ex1"]);
+    expect(scoreUpdates().map((u) => u.id)).toEqual(candidates.map((_, i) => `ex${i + 1}`));
+    expect(db.$executeRaw).toHaveBeenCalledTimes(2);
   });
 
   it("skips snapshot already captured this hour", async () => {
@@ -158,7 +198,7 @@ describe("saveCandidates", () => {
   });
 
   it("writes velocityScore and rawMetrics.velocityWindowHours after snapshot", async () => {
-    db.viralExample.findUnique.mockResolvedValue({ rawMetrics: JSON.stringify({ firstSeenAt: "x", llmAnalyzedAt: "y" }) });
+    storeExample(JSON.stringify({ firstSeenAt: "x", llmAnalyzedAt: "y" }));
     db.viralExampleSnapshot.findMany.mockResolvedValue([{ exampleId: "ex1", capturedAt: new Date(NOW.getTime() - 2 * HOUR), views: 400 }]);
     await saveCandidates("b1", [candidate], NOW);
     expect(db.viralExampleSnapshot.findMany).toHaveBeenCalledWith({
@@ -182,7 +222,7 @@ describe("discoverShorts", () => {
     const result = await discoverShorts("b1", NOW);
     expect(result).toMatchObject({ discovered: 0, saved: 0, quotaUsed: 0 });
     expect(result.errors[0]).toMatchObject({ adapter: "youtube_shorts", source: "auth" });
-    expect(db.viralExample.upsert).not.toHaveBeenCalled();
+    expect(db.viralExample.createManyAndReturn).not.toHaveBeenCalled();
     expect(db.viralExampleSnapshot.createMany).not.toHaveBeenCalled();
   });
 
@@ -247,8 +287,6 @@ describe("snapshotShorts error isolation and grouping", () => {
     expect(db.viralExampleSnapshot.createMany).toHaveBeenCalledTimes(1);
     expect(db.$executeRaw).toHaveBeenCalledTimes(1);
     expect(scoreUpdates()).toHaveLength(50);
-    expect(db.viralExample.findUnique).not.toHaveBeenCalled();
-    expect(db.viralExample.update).not.toHaveBeenCalled();
   });
 
   it("snapshots every row sharing a sourceKey and requests the id once", async () => {
@@ -287,8 +325,10 @@ describe("discoverShorts save isolation", () => {
       errors: [],
       quotaUsed: 100,
     });
-    db.viralExample.upsert.mockRejectedValueOnce(new Error("save failed"));
-    db.viralExample.upsert.mockResolvedValue({ id: "ex2", rawMetrics: "{}" });
+    db.viralExample.createManyAndReturn.mockImplementation(async (args: { data: Array<{ sourceKey: string }> }) => {
+      if (args.data.some((d) => d.sourceKey === "vid1")) throw new Error("save failed");
+      return createExamples(args);
+    });
     const result = await discoverShorts("b1", NOW);
     expect(result).toMatchObject({ discovered: 2, saved: 1, quotaUsed: 100 });
     expect(result.errors).toEqual([{ adapter: "youtube_shorts", source: "save:vid1", message: "save failed" }]);
@@ -361,7 +401,7 @@ function eligible(count: number) {
 }
 
 function updatedMetrics(index: number): Record<string, unknown> {
-  return JSON.parse(db.viralExample.update.mock.calls[index][0].data.rawMetrics);
+  return baselineUpdates()[index].rawMetrics;
 }
 
 describe("updateChannelBaselines", () => {
@@ -375,9 +415,9 @@ describe("updateChannelBaselines", () => {
     expect(result.errors).toEqual([]);
     expect(client.recentUploads).toHaveBeenCalledTimes(1);
     expect(client.recentUploads).toHaveBeenCalledWith("UUc1", 50);
-    const updates = db.viralExample.update.mock.calls.map((c) => c[0]);
-    expect(updates.map((u) => u.where.id)).toEqual(["e1", "e2"]);
-    expect(updates[0].data.viralScore).toBe(400);
+    expect(db.$executeRaw).toHaveBeenCalledTimes(1);
+    expect(baselineUpdates().map((u) => u.id)).toEqual(["e1", "e2"]);
+    expect(baselineUpdates()[0].viralScore).toBe(400);
     expect(updatedMetrics(0)).toMatchObject({
       baselineStatus: "measured",
       channelMedianViews: 250,
@@ -410,9 +450,7 @@ describe("updateChannelBaselines", () => {
     const client = clientWith({});
     await run(client);
     expect(client.listChannels).not.toHaveBeenCalled();
-    expect(db.viralExample.update).toHaveBeenCalledTimes(1);
-    expect(db.viralExample.update.mock.calls[0][0].where.id).toBe("e2");
-    expect(db.viralExample.update.mock.calls[0][0].data.viralScore).toBe(200);
+    expect(baselineUpdates()).toEqual([expect.objectContaining({ id: "e2", viralScore: 200 })]);
   });
 
   it("stores insufficient when fewer than 5 eligible uploads", async () => {
@@ -426,7 +464,7 @@ describe("updateChannelBaselines", () => {
       baselineComputedAt: NOW.toISOString(),
       outlierRatio: null,
     });
-    expect(db.viralExample.update.mock.calls[0][0].data.viralScore).toBe(0);
+    expect(baselineUpdates()[0].viralScore).toBe(0);
   });
 
   it("ignores rows with broken rawMetrics or no channelId", async () => {
@@ -436,7 +474,7 @@ describe("updateChannelBaselines", () => {
     ]);
     const result = await run(clientWith({}));
     expect(result.errors).toEqual([]);
-    expect(db.viralExample.update).not.toHaveBeenCalled();
+    expect(db.$executeRaw).not.toHaveBeenCalled();
   });
 
   it("marks a channel without an uploads playlist as skipped and continues", async () => {
@@ -444,7 +482,7 @@ describe("updateChannelBaselines", () => {
     const result = await run(clientWith({ ...eligible(5), missing: ["c1"] }));
     expect(result.errors).toEqual([{ adapter: "youtube_shorts", source: "baseline:c1", message: "uploads playlist not found" }]);
     expect(updatedMetrics(0)).toMatchObject({ baselineStatus: "skipped", channelMedianViews: null, baselineSampleSize: 0, baselineComputedAt: null, outlierRatio: null });
-    expect(db.viralExample.update.mock.calls[0][0].data.viralScore).toBe(0);
+    expect(baselineUpdates()[0].viralScore).toBe(0);
     expect(updatedMetrics(1)).toMatchObject({ baselineStatus: "measured", channelMedianViews: 250 });
   });
 
@@ -471,6 +509,6 @@ describe("updateChannelBaselines", () => {
     db.viralExample.findMany.mockResolvedValue([stored("e1", "c1", same)]);
     const client = clientWith({ missing: ["c1"] });
     await run(client);
-    expect(db.viralExample.update).not.toHaveBeenCalled();
+    expect(db.$executeRaw).not.toHaveBeenCalled();
   });
 });
