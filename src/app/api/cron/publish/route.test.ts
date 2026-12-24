@@ -262,27 +262,29 @@ describe("GET /api/cron/publish", () => {
   });
 
   describe("empty publish queue", () => {
-    const runWithQueue = async (counts: { needsReview?: number; scheduledLater?: number }) => {
+    const runWithQueue = async (counts: { needsReview?: number; scheduledLater?: number; held?: number; publishedLast24h?: number }) => {
       mocks.findBrands.mockResolvedValue([{ id: "brand_global", name: "CosmicPath Global" }]);
       mocks.findPost.mockResolvedValue(null);
       mocks.sendSystemAlert.mockClear();
       const { prisma } = await import("@/lib/prisma");
       vi.mocked(prisma.post.count).mockImplementation((async ({ where }: { where: Record<string, unknown> }) => {
         if (where.status === "NEEDS_REVIEW") return counts.needsReview ?? 0;
+        if (where.status === "PENDING" && where.qualityPass === false) return counts.held ?? 0;
+        if (where.status === "PUBLISHED") return counts.publishedLast24h ?? 0;
         if (where.status === "PENDING" && where.scheduledAt) return counts.scheduledLater ?? 0;
         return 0;
       }) as never);
       try {
         const { GET } = await import("@/app/api/cron/publish/route");
         const response = await GET({ headers: new Headers(), nextUrl: new URL("http://localhost/api/cron/publish") } as never);
-        return (await response.json()).skipped;
+        return { status: response.status, skipped: (await response.json()).skipped };
       } finally {
         vi.mocked(prisma.post.count).mockReset().mockResolvedValue(0);
       }
     };
 
     it("names drafts stuck in review and alerts, since refill counts them as a full backlog", async () => {
-      const skipped = await runWithQueue({ needsReview: 5 });
+      const { skipped } = await runWithQueue({ needsReview: 5 });
 
       expect(skipped).toEqual([{ brandId: "brand_global", brandName: "CosmicPath Global", reason: "awaiting_review" }]);
       expect(mocks.sendSystemAlert).toHaveBeenCalledWith(expect.objectContaining({
@@ -293,15 +295,24 @@ describe("GET /api/cron/publish", () => {
     });
 
     it("names future-scheduled drafts without alerting", async () => {
-      const skipped = await runWithQueue({ scheduledLater: 2 });
+      const { skipped } = await runWithQueue({ scheduledLater: 2 });
 
       expect(skipped).toEqual([{ brandId: "brand_global", brandName: "CosmicPath Global", reason: "scheduled_later" }]);
       expect(mocks.sendSystemAlert).not.toHaveBeenCalled();
     });
 
     it("keeps no_pending for a truly empty queue", async () => {
-      expect(await runWithQueue({})).toEqual([{ brandId: "brand_global", brandName: "CosmicPath Global", reason: "no_pending" }]);
+      const { status, skipped } = await runWithQueue({});
+      expect(status).toBe(200);
+      expect(skipped).toEqual([{ brandId: "brand_global", brandName: "CosmicPath Global", reason: "no_pending" }]);
       expect(mocks.sendSystemAlert).not.toHaveBeenCalled();
+    });
+
+    // 2026-12-10..24: cosmicpath had only held drafts left and every run answered 200, so nobody noticed for two weeks.
+    it("fails the run when only held drafts are left and nothing was published for 24h", async () => {
+      const heldSkip = [{ brandId: "brand_global", brandName: "CosmicPath Global", reason: "quality_blocked" }];
+      expect(await runWithQueue({ held: 12 })).toEqual({ status: 500, skipped: heldSkip });
+      expect(await runWithQueue({ held: 12, publishedLast24h: 1 })).toEqual({ status: 200, skipped: heldSkip });
     });
   });
 
