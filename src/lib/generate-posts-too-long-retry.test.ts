@@ -3,6 +3,15 @@ import { describe, expect, it, vi } from "vitest";
 
 const LONG = `Scorpios hold grudges like heirlooms.\n\n${"Korean saju reads the hour you were born, not just the month. ".repeat(6)}`;
 const SHORT = "Scorpios hold grudges like heirlooms.\n\nKorean saju reads your birth hour too.\n\nThat hour is the part you never chose.";
+// 322 characters, the length the 2026-12-25 refill failed at.
+const SLIGHTLY_LONG = [
+  "Scorpios hold grudges like heirlooms.",
+  "Korean saju looks at the day you were born, not just the month.",
+  "That day carries one of five elements, and it sets how you hurt.",
+  "Most people never get told which one runs them.",
+  "Water holds the feeling long after the fight is all over.",
+  "Your sign keeps the score. Your day decides.",
+].join("\n\n");
 
 const state = vi.hoisted(() => ({ prompts: [] as string[], replies: [] as string[], created: [] as Array<{ content: string }> }));
 
@@ -47,6 +56,7 @@ vi.mock("@/lib/quality-gate", async (importOriginal) => ({
 
 vi.mock("@/lib/english-naturalness", () => ({ judgeEnglishNaturalness: vi.fn(async () => ({ natural: true, reason: "" })) }));
 
+import { trimToEnglishMax } from "@/lib/domain-registry";
 import { generatePostsForBrand } from "@/lib/generate-posts";
 
 const brand = {
@@ -88,7 +98,40 @@ describe("too-long English draft retry", () => {
     expect(state.prompts[0]).not.toContain("max 500 chars");
     expect(state.prompts[0]).not.toContain("Previous draft, too long");
     expect(state.prompts[1]).toContain("Too long:");
-    expect(state.prompts[1]).toContain(`Previous draft, too long. Keep its hook and strongest lines and cut it down; do not write a new post:\n${LONG.trim()}`);
+    expect(state.prompts[1]).toContain("Previous draft, too long. Keep its hook and strongest lines and cut it down; do not write a new post.");
+    // The retry aims below the 300 cap, because the model overshoots whatever number it is given.
+    expect(state.prompts[1]).toContain(`It is ${LONG.trim().length} characters`);
+    expect(state.prompts[1]).toContain(`to land near 240:\n${LONG.trim()}`);
     expect(state.created[0]?.content).toBe(SHORT);
+  });
+
+  it("drops one body line when every retry is still slightly over the cap", async () => {
+    expect(SLIGHTLY_LONG.length).toBe(322);
+    state.created.length = 0;
+    state.replies.push(SLIGHTLY_LONG, SLIGHTLY_LONG, SLIGHTLY_LONG);
+    const result = await generatePostsForBrand(brand, { count: 1, insertAtFront: false, requestedCampaignId: null, approvedCampaignStart: false, postCategory: "GENERAL" });
+    if (!result.ok) throw new Error(result.error);
+    const saved = state.created[0]?.content ?? "";
+    expect(saved.length).toBeLessThanOrEqual(300);
+    expect(saved).toBe(SLIGHTLY_LONG.replace("\n\nMost people never get told which one runs them.", ""));
+  });
+
+  it("still fails a draft no single line can save", async () => {
+    state.replies.push(LONG, LONG, LONG);
+    await expect(generatePostsForBrand(brand, { count: 1, insertAtFront: false, requestedCampaignId: null, approvedCampaignStart: false, postCategory: "GENERAL" }))
+      .rejects.toThrow(/Too long:/);
+  });
+});
+
+describe("trimToEnglishMax", () => {
+  it("keeps a line the next line leans on", () => {
+    const post = SLIGHTLY_LONG.replace("Water holds the feeling", "That is why water holds the feeling");
+    expect(trimToEnglishMax("plain_take", post)).toContain("Most people never get told which one runs them.");
+  });
+
+  it("leaves the 12-animal list and the legend story alone", () => {
+    const post = Array.from({ length: 14 }, (_, i) => `Line ${i} of a list that runs far too long`).join("\n");
+    expect(trimToEnglishMax("all_twelve_series", post)).toBeNull();
+    expect(trimToEnglishMax("zodiac_lore", post)).toBeNull();
   });
 });

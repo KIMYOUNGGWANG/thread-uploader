@@ -12,6 +12,7 @@
 
 import type { ContentTrack } from "./quota-bandit-router";
 import { isNewYearModeId } from "./new-year/new-year-season";
+import { hasThreadPartMarker } from "./thread-splitter";
 
 export interface DomainFormulaConfig {
   id: string;
@@ -70,6 +71,29 @@ const ENGLISH_MAX_CHARS_BY_FORMULA: Record<string, number> = { all_twelve_series
 
 export function englishMaxChars(formulaId: string): number {
   return ENGLISH_MAX_CHARS_BY_FORMULA[formulaId] ?? ENGLISH_MAX_CHARS_DEFAULT;
+}
+
+// A line opening with one of these leans on the line above it, so that line can't be dropped.
+const LEANS_ON_PREVIOUS_LINE = /^(?:and|but|so|because|that|this|these|those|it|they|then|which|or|yet|instead)\b/i;
+
+/**
+ * Last resort for a draft still slightly over the cap after every retry: drops the shortest single body line that brings it
+ * under. The first two lines (hook and saju detail) and the closing line always stay. Null when no single line does it.
+ */
+export function trimToEnglishMax(formulaId: string, post: string): string | null {
+  // Formulas with their own cap are the 12-line list and the legend story: a missing line breaks both.
+  if (ENGLISH_MAX_CHARS_BY_FORMULA[formulaId] || hasThreadPartMarker(post)) return null;
+  const lines = post.split("\n").map((line) => line.trim());
+  const filled = lines.flatMap((line, index) => (line ? [index] : []));
+  const candidates = filled
+    .slice(2, -1)
+    .filter((index) => !LEANS_ON_PREVIOUS_LINE.test(lines[filled[filled.indexOf(index) + 1]]))
+    .sort((a, b) => lines[a].length - lines[b].length);
+  for (const index of candidates) {
+    const trimmed = lines.filter((_, i) => i !== index).join("\n").replace(/\n{3,}/g, "\n\n").trim();
+    if (trimmed.length <= englishMaxChars(formulaId)) return trimmed;
+  }
+  return null;
 }
 
 export function englishShapeRule(formulaId: string): string {
