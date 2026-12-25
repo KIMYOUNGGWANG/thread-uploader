@@ -123,7 +123,7 @@ export function ChannelDistributionSection({ brandId, data }: { brandId: string;
                       setBusy(`connect-${p.id}`);
                       window.location.assign(`/api/oauth/${p.id}/start?brandId=${encodeURIComponent(brandId)}`);
                     }}
-                    className="border-violet-500/40 bg-transparent text-violet-200 hover:bg-violet-500/10"
+                    className="border-violet-500/40 bg-transparent text-violet-200 hover:bg-violet-500/10 hover:text-violet-100"
                   >
                     {busy === `connect-${p.id}` ? <RefreshCw className="mr-1.5 h-4 w-4 animate-spin" /> : <Key className="mr-1.5 h-4 w-4" />}
                     {connected ? "다시 연결" : "연결"}
