@@ -115,49 +115,49 @@ export async function buildMorningReport(ownerId: string | null, now = new Date(
   const brandById = new Map(brands.map((b) => [b.id, b]));
   const nameOf = (id: string) => brandById.get(id)?.name ?? "";
 
-  const [uploads, threadsPosts, pendingDrafts, queued, backlog, accounts, clipCounts, factoryBrands, unjudged] = await Promise.all([
-    prisma.channelUpload.findMany({
-      where: {
-        brandId: { in: brandIds },
-        OR: [
-          { publishedAt: { gte: since } },
-          { status: "FAILED", updatedAt: { gte: new Date(now.getTime() - 3 * DAY_MS) } },
-          { status: "PUBLISHED", privacy: "private", publishedAt: { gte: new Date(now.getTime() - 14 * DAY_MS) } },
-        ],
-      },
-      include: { channelAccount: { select: { platform: true } }, videoDraft: { select: { script: true } }, post: { select: { content: true } } },
-      orderBy: { updatedAt: "desc" },
-      take: 200,
-    }),
-    prisma.post.findMany({
-      where: { brandId: { in: brandIds }, OR: [{ publishedAt: { gte: since } }, { status: "FAILED", createdAt: { gte: since } }] },
-      select: { id: true, brandId: true, status: true, content: true, publishedAt: true, createdAt: true, views: true, errorLog: true, threadsId: true },
-      orderBy: { publishedAt: "desc" },
-      take: 100,
-    }),
-    prisma.videoDraft.findMany({
-      where: { brandId: { in: brandIds }, status: "COMPLETED", autoPublishAt: { gt: now }, uploads: { none: {} } },
-      select: { id: true, brandId: true, script: true, coverUrl: true, autoPublishAt: true, canceledAt: true },
-      orderBy: { autoPublishAt: "asc" },
-    }),
-    prisma.channelUpload.findMany({
-      where: { brandId: { in: brandIds }, status: "QUEUED", scheduledAt: { gt: now } },
-      include: { channelAccount: { select: { platform: true } }, post: { select: { content: true } } },
-      orderBy: { scheduledAt: "asc" },
-    }),
-    prisma.post.groupBy({
-      by: ["brandId", "status"],
-      where: { brandId: { in: brandIds }, status: { in: ["PENDING", "NEEDS_REVIEW"] } },
-      _count: { _all: true },
-    }),
-    prisma.channelAccount.findMany({
-      where: { brandId: { in: brandIds }, platform: { in: ["youtube", "tiktok", "x"] }, enabled: true },
-      select: { brandId: true, platform: true, accessToken: true, refreshToken: true },
-    }),
-    prisma.clipAsset.groupBy({ by: ["brandId"], where: { brandId: { in: brandIds }, enabled: true }, _count: { _all: true } }),
-    prisma.videoDraft.groupBy({ by: ["brandId"], where: { brandId: { in: brandIds }, createdAt: { gte: new Date(now.getTime() - 14 * DAY_MS) } }, _count: { _all: true } }),
-    prisma.videoDraft.count({ where: { brandId: { in: brandIds }, status: "COMPLETED", userVerdict: null, createdAt: { gte: new Date(now.getTime() - 7 * DAY_MS) } } }),
-  ]);
+  // One query at a time: DATABASE_URL has connection_limit=1, so Promise.all only queued these behind each other until
+  // the 10s pool timeout failed the page right after a successful login (2026-12-25).
+  const uploads = await prisma.channelUpload.findMany({
+    where: {
+      brandId: { in: brandIds },
+      OR: [
+        { publishedAt: { gte: since } },
+        { status: "FAILED", updatedAt: { gte: new Date(now.getTime() - 3 * DAY_MS) } },
+        { status: "PUBLISHED", privacy: "private", publishedAt: { gte: new Date(now.getTime() - 14 * DAY_MS) } },
+      ],
+    },
+    include: { channelAccount: { select: { platform: true } }, videoDraft: { select: { script: true } }, post: { select: { content: true } } },
+    orderBy: { updatedAt: "desc" },
+    take: 200,
+  });
+  const threadsPosts = await prisma.post.findMany({
+    where: { brandId: { in: brandIds }, OR: [{ publishedAt: { gte: since } }, { status: "FAILED", createdAt: { gte: since } }] },
+    select: { id: true, brandId: true, status: true, content: true, publishedAt: true, createdAt: true, views: true, errorLog: true, threadsId: true },
+    orderBy: { publishedAt: "desc" },
+    take: 100,
+  });
+  const pendingDrafts = await prisma.videoDraft.findMany({
+    where: { brandId: { in: brandIds }, status: "COMPLETED", autoPublishAt: { gt: now }, uploads: { none: {} } },
+    select: { id: true, brandId: true, script: true, coverUrl: true, autoPublishAt: true, canceledAt: true },
+    orderBy: { autoPublishAt: "asc" },
+  });
+  const queued = await prisma.channelUpload.findMany({
+    where: { brandId: { in: brandIds }, status: "QUEUED", scheduledAt: { gt: now } },
+    include: { channelAccount: { select: { platform: true } }, post: { select: { content: true } } },
+    orderBy: { scheduledAt: "asc" },
+  });
+  const backlog = await prisma.post.groupBy({
+    by: ["brandId", "status"],
+    where: { brandId: { in: brandIds }, status: { in: ["PENDING", "NEEDS_REVIEW"] } },
+    _count: { _all: true },
+  });
+  const accounts = await prisma.channelAccount.findMany({
+    where: { brandId: { in: brandIds }, platform: { in: ["youtube", "tiktok", "x"] }, enabled: true },
+    select: { brandId: true, platform: true, accessToken: true, refreshToken: true },
+  });
+  const clipCounts = await prisma.clipAsset.groupBy({ by: ["brandId"], where: { brandId: { in: brandIds }, enabled: true }, _count: { _all: true } });
+  const factoryBrands = await prisma.videoDraft.groupBy({ by: ["brandId"], where: { brandId: { in: brandIds }, createdAt: { gte: new Date(now.getTime() - 14 * DAY_MS) } }, _count: { _all: true } });
+  const unjudged = await prisma.videoDraft.count({ where: { brandId: { in: brandIds }, status: "COMPLETED", userVerdict: null, createdAt: { gte: new Date(now.getTime() - 7 * DAY_MS) } } });
 
   const recent: ReportUpload[] = [];
   for (const post of threadsPosts) {
