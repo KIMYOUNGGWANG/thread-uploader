@@ -57,7 +57,7 @@ export function TelegramChannelCard({ brandId, account, botReady }: { brandId: s
           className="min-w-0 flex-1 px-3 py-2 bg-slate-800 border border-slate-700 rounded-lg text-white text-sm placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-violet-500"
         />
         <Button type="button" variant="outline" size="sm" disabled={busy || !botReady || !chat.trim()} onClick={() => void connect()}
-          className="border-violet-500/40 bg-transparent text-violet-200 hover:bg-violet-500/10">
+          className="border-violet-500/40 bg-transparent text-violet-200 hover:bg-violet-500/10 hover:text-violet-100">
           {busy ? <RefreshCw className="mr-1.5 h-4 w-4 animate-spin" /> : <Send className="mr-1.5 h-4 w-4" />}
           {account ? "다시 연결" : "연결"}
         </Button>

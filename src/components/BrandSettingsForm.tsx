@@ -419,7 +419,7 @@ function BasicTab({
         <Field label="토큰 만료일">
           <input
             type="date" value={tokenExpiry} onChange={(e) => setTokenExpiry(e.target.value)}
-            className={INPUT_CLASS}
+            className={`${INPUT_CLASS} [color-scheme:dark]`}
           />
         </Field>
         <div className="rounded-xl border border-violet-500/20 bg-violet-500/5 p-4">
@@ -430,7 +430,7 @@ function BasicTab({
             onClick={handleThreadsReconnect}
             disabled={isConnecting}
             variant="outline"
-            className="mt-3 border-violet-500/40 text-violet-200 hover:bg-violet-500/10"
+            className="mt-3 border-violet-500/40 bg-transparent text-violet-200 hover:bg-violet-500/10 hover:text-violet-100"
           >
             {isConnecting ? <RefreshCw className="mr-1.5 h-4 w-4 animate-spin" /> : <Key className="mr-1.5 h-4 w-4" />}
             {isConnecting ? "Meta로 이동 중..." : "Threads 다시 연결"}
@@ -491,7 +491,7 @@ function InstagramConnectionSection({
           onClick={handleConnect}
           disabled={isConnecting}
           variant="outline"
-          className="mt-3 border-pink-500/40 text-pink-200 hover:bg-pink-500/10"
+          className="mt-3 border-pink-500/40 bg-transparent text-pink-200 hover:bg-pink-500/10 hover:text-pink-100"
         >
           {isConnecting ? <RefreshCw className="mr-1.5 h-4 w-4 animate-spin" /> : <Key className="mr-1.5 h-4 w-4" />}
           {isConnecting ? "Instagram으로 이동 중..." : isConnected ? "Instagram 다시 연결" : "Instagram 연결"}
@@ -522,7 +522,7 @@ function InstagramBioLinkField({ instagram, onCopy }: { instagram: InstagramConn
     <Field label="바이오 링크" hint={`인스타 합계: 클릭 ${instagram.clicks} · 전환 ${instagram.conversions}`}>
       <div className="flex gap-2">
         <input type="text" readOnly value={instagram.bioLink} className={INPUT_CLASS} />
-        <Button type="button" variant="outline" onClick={onCopy} className="shrink-0">복사</Button>
+        <Button type="button" variant="outline" onClick={onCopy} className="shrink-0 border-slate-600 bg-transparent text-slate-200 hover:bg-slate-800 hover:text-white">복사</Button>
       </div>
     </Field>
   );
@@ -1149,7 +1149,7 @@ function FormulaEditModal({
         </div>
 
         <div className="flex gap-3 mt-5">
-          <Button variant="outline" onClick={onClose} className="flex-1 border-slate-700 text-slate-300">취소</Button>
+          <Button variant="outline" onClick={onClose} className="flex-1 border-slate-700 bg-transparent text-slate-300 hover:bg-slate-800 hover:text-white">취소</Button>
           <Button onClick={() => onSave(formula)} className="flex-1 bg-violet-600 hover:bg-violet-700 text-white">
             {isNew ? "추가" : "저장"}
           </Button>
