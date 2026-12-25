@@ -52,7 +52,7 @@ import {
 import { getActiveCampaign, parseBrandConfig } from "@/types/brand";
 import type { BrandConfig, CampaignConfig, QualityProfileId } from "@/types/brand";
 import { parseViralMemory } from "@/types/viral";
-import { englishMaxChars, findBorrowedYearBoundaryClaim, findFormulaShapeViolation, getDomainPreset, normalizeIpchunSpelling } from "@/lib/domain-registry";
+import { englishMaxChars, findBorrowedYearBoundaryClaim, findFormulaShapeViolation, getDomainPreset, normalizeIpchunSpelling, trimToEnglishMax } from "@/lib/domain-registry";
 import { CONCEPT_FIRST_MODE_IDS, WESTERN_ANCHOR_FORMULA_IDS, findMissingFirstLineConcept, findMissingWesternAnchor, withSignatureOpener } from "@/lib/first-line-rules";
 import { resolveDynamicContext, isRelationshipTopic, planTopicQuota, alignRelationshipSlots } from "@/lib/context-matrix-engine";
 import { remediatePostAlgorithmic } from "@/lib/remediation-engine";
@@ -239,6 +239,8 @@ function ensureMaxThreadsLength(content: string): string {
 }
 
 const TOO_LONG_PREFIX = "Too long:";
+// Models can't count characters: asked for "under 300", retries came back at 322 and 336 (2026-12-25). Aim lower than the cap.
+const SHORTEN_MARGIN = 60;
 
 async function generateOne(
   experiment: GrowthExperiment,
@@ -465,18 +467,28 @@ async function generateWithQuality(
     // Every reason seen so far goes back on each retry. Passing only the latest ones let a retry that fixed the
     // calendar date bring back the 자격증 saturation it had fixed one attempt earlier (2026-11-16 logs).
     const seenReasons: string[] = [];
+    const isTooLong = () => gate.reasons.some((reason) => reason.startsWith(TOO_LONG_PREFIX));
     for (let attempt = 1; attempt <= maxRetries && !gate.pass; attempt++) {
       // Feeding "too close to the source" back would only paraphrase to just under the threshold; drop the draft instead.
       if (experiment.referenceReplay && gate.reasons.some((reason) => reason.startsWith(REFERENCE_COPY_REASON))) break;
       console.warn(`Quality FAIL (${gate.profile}, score ${gate.score}, attempt ${attempt}/${maxRetries}):`, gate.reasons);
       // A blind retry told only "too long" wrote a fresh, equally long post (global refills 2026-11-07..10 failed at 392-575
       // characters), so a too-long draft is handed back to be cut down instead of rewritten from scratch.
-      const shortenDraft = gate.reasons.some((reason) => reason.startsWith(TOO_LONG_PREFIX))
-        ? [`Previous draft, too long. Keep its hook and strongest lines and cut it down; do not write a new post:\n${result.post}`]
+      const length = threadRootPart(result.post).length;
+      const target = englishMaxChars(experiment.formula.id) - SHORTEN_MARGIN;
+      const shortenDraft = isTooLong()
+        ? [`Previous draft, too long. Keep its hook and strongest lines and cut it down; do not write a new post. It is ${length} characters: delete whole lines, about ${Math.ceil((length - target) / 6)} words in total, to land near ${target}:\n${result.post}`]
         : [];
       for (const reason of gate.reasons) if (!seenReasons.includes(reason)) seenReasons.push(reason);
       result = await generateOne(experiment, config, growthContext, viralContext, recentPostContext, [...feedback, ...seenReasons, ...shortenDraft]);
       gate = await gateWithJudges(result.post, result.firstComment);
+    }
+    // Still too long after the last retry: drop one line instead of the whole draft. Every gate and judge runs again.
+    const trimmed = !gate.pass && isTooLong() ? trimToEnglishMax(experiment.formula.id, result.post) : null;
+    if (trimmed) {
+      const trimmedGate = await gateWithJudges(trimmed, result.firstComment);
+      if (trimmedGate.pass) return { result: { ...result, post: trimmed }, gate: trimmedGate };
+      console.warn("Trimmed draft still fails:", trimmedGate.reasons);
     }
     return { result, gate };
   };
